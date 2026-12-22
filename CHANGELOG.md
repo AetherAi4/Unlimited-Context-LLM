@@ -15,6 +15,15 @@ All notable changes to `aether-context` are documented here. Format follows
 - `bench/latent_transfer/`: a preregistered experiment (G-W7) testing whether the learned capsule
   carries context on unseen documents, phrasings and a yes/no task family against blank,
   shuffled, mismatched and no-capsule controls, with cost including training.
+- Ollama backend: `think=` (`True`/`False`/`"low"`/`"high"`…) is sent as Ollama's top-level
+  `think` field; also accepted as `model_options["think"]`. Default leaves the model's own default.
+
+### Fixed
+- Ollama backend budgeted for a model's advertised *maximum* context
+  (`model_info.*context_length`, e.g. 1,048,576) while Ollama ran its small default window, so
+  the engine never spilled and Ollama silently truncated the prompt. `context_window` is now the
+  window Ollama runs (explicit value → `model_options["num_ctx"]` → Modelfile `num_ctx` →
+  advertised maximum capped at 8192), and every request pins it with `options.num_ctx`.
 
 ## [0.5.0] — 2026-09-27
 

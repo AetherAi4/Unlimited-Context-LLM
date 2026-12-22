@@ -308,10 +308,20 @@ class MockLLM:
 class OllamaLLM:
     """Ollama adapter over HTTP using only the standard library (``urllib``).
 
-    Talks to ``<host>/api/chat`` with ``stream=true``. ``context_window`` is auto-detected
-    from ``<host>/api/show`` metadata (``model_info.*context_length`` / ``num_ctx``),
-    falling back to :data:`DEFAULT_CONTEXT_WINDOW` if the probe fails (fail-soft). Token
-    counts use the chars/4 estimate (Ollama exposes no count endpoint).
+    Talks to ``<host>/api/chat`` with ``stream=true``. Token counts use the chars/4 estimate
+    (Ollama exposes no count endpoint).
+
+    ``context_window`` is the window Ollama will **actually run**, not the model's advertised
+    maximum, and every request sends it as ``options.num_ctx`` so the engine and the daemon
+    always agree. Resolution order: an explicit ``context_window``; ``model_options["num_ctx"]``;
+    a ``num_ctx`` in the model's Modelfile parameters (``/api/show``); else the advertised
+    ``model_info.*context_length`` capped at :data:`DEFAULT_CONTEXT_WINDOW`. Without this, a
+    model advertising e.g. 1M tokens made the engine budget for 1M while Ollama ran its small
+    default window and silently truncated the prompt. A failed probe degrades to
+    :data:`DEFAULT_CONTEXT_WINDOW` (fail-soft).
+
+    ``think`` (``True``/``False`` or a level such as ``"low"``/``"high"``) is sent as Ollama's
+    top-level ``think`` field; ``None`` (the default) leaves the model's own default.
     """
 
     def __init__(
@@ -322,11 +332,20 @@ class OllamaLLM:
         context_window: Optional[int] = None,
         pull: bool = False,
         model_options: Optional[dict] = None,
+        think: "bool | str | None" = None,
     ) -> None:
         self.name: str = ref
         self.host: str = host.rstrip("/")
         self._pull: bool = pull
         self._model_options: dict = dict(model_options or {})
+        # `think` is a top-level request field in Ollama, not a runtime option; accept it in
+        # model_options too, but never forward it inside `options`.
+        opt_think = self._model_options.pop("think", None)
+        self._think: "bool | str | None" = think if think is not None else opt_think
+        if context_window is None:
+            opt_ctx = self._model_options.get("num_ctx")
+            if isinstance(opt_ctx, int) and opt_ctx > 0:
+                context_window = opt_ctx
         # Lazily resolved; an explicit value wins, else probe (fail-soft), else fallback.
         self._context_window: Optional[int] = context_window
 
@@ -357,17 +376,23 @@ class OllamaLLM:
 
     @staticmethod
     def _extract_context_length(body: dict) -> int:
-        """Pull a context length out of /api/show metadata; fallback if absent."""
-        info = body.get("model_info") or {}
-        for key, value in info.items():
-            if key.endswith("context_length") and isinstance(value, int) and value > 0:
-                return value
+        """The window Ollama will run for this model, from /api/show metadata.
+
+        A Modelfile ``num_ctx`` is what Ollama actually loads with, so it wins. Otherwise the
+        advertised ``*context_length`` is only the model's *maximum*: Ollama does not run it by
+        default, so cap it at :data:`DEFAULT_CONTEXT_WINDOW` (the window then requested via
+        ``num_ctx`` on every call). Fallback if neither is present.
+        """
         params = body.get("parameters")
         if isinstance(params, str):
             for line in params.splitlines():
                 parts = line.split()
                 if len(parts) == 2 and parts[0] == "num_ctx" and parts[1].isdigit():
                     return int(parts[1])
+        info = body.get("model_info") or {}
+        for key, value in info.items():
+            if key.endswith("context_length") and isinstance(value, int) and value > 0:
+                return min(value, DEFAULT_CONTEXT_WINDOW)
         return DEFAULT_CONTEXT_WINDOW
 
     # -- generation ----------------------------------------------------------
@@ -388,14 +413,17 @@ class OllamaLLM:
         messages.append({"role": "user", "content": prompt})
 
         options = dict(self._model_options)
+        # Always pin the daemon's window to the one the engine budgets for.
+        options["num_ctx"] = self.context_window
         if stop:
             options["stop"] = list(stop)
         if max_tokens is not None:
             options["num_predict"] = int(max_tokens)
 
         body: dict = {"model": self.name, "messages": messages, "stream": True}
-        if options:
-            body["options"] = options
+        body["options"] = options
+        if self._think is not None:
+            body["think"] = self._think
 
         yield from self._stream_chat(body)
 
