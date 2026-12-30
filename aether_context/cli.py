@@ -46,6 +46,7 @@ import sys
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Sequence
@@ -58,6 +59,8 @@ from aether_context.config import (
     free_disk_bytes,
     reach_tokens,
 )
+from aether_context.context_pool import ContextPool
+from aether_context.encoder import ENCODER_VERSION
 from aether_context.errors import AetherContextError, PoolBudgetError
 from aether_context.session import Session
 from aether_context.ui import Console
@@ -169,7 +172,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_session_flags(p_chat)
 
     p_status = subparsers.add_parser(
-        "status", help="print pool GB / slices / reach / hit rate / pool-mode / index."
+        "status", help="show pool usage, store size, last index time and embedding model."
     )
     _add_session_flags(p_status)
 
@@ -342,7 +345,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     else:
         ui.command("aether-context chat --model mock", "works offline, right now")
     ui.command("aether-context run \"summarize this repo\"", "one-shot task")
-    ui.command("aether-context status", "pool, reach, hit rate")
+    ui.command("aether-context status", "pool usage, last index, embedding model")
     ui.command("aether-context doctor", "diagnose anything that breaks")
     ui.line()
     return 0 if ok else 1
@@ -575,49 +578,41 @@ def _status_line(s: dict[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# status — open the pool read-only and print the honest status fields.
+# status — inspect the persisted pool without opening a session.
 # ---------------------------------------------------------------------------
 def _cmd_status(args: argparse.Namespace) -> int:
-    """Print the status fields for the pool at ``--dir`` (no live session, so hit rate N/A).
-
-    Loads the persisted :class:`PoolConfig`, opens the pool read-only to count its slices,
-    and reports reach / capacity / resident-RAM estimate. The hit rate is honestly ``N/A``
-    here: there is no running pager to measure, so we do not fabricate one.
-    """
+    """Report the configured pool and its on-disk index. Live hit rate is unavailable."""
     pool_dir = _resolve_dir(args.dir)
     cfg = PoolConfig.load(pool_dir)
-    slices, capacity = _pool_counts(cfg)
+    stats = ContextPool.disk_stats(cfg)
     reach = reach_tokens(cfg.pool_gb)
     resident_mb = cfg.pool_gb * _INDEX_MB_PER_GB
     ui = _ui()
     ui.heading("aether-context status")
-    fill = (slices / capacity) if capacity else 0.0
+    fill = (stats.count / stats.capacity) if stats.capacity else 0.0
     ui.field("pool:", f"{cfg.pool_gb} GB  (reach ~= {reach / 1e9:.2f}B tokens)")
-    ui.field("slices:", f"{slices} / {capacity}  {ui.bar(fill, slots=16)}")
+    size = f"{stats.store_bytes:,} bytes" if stats.store_bytes is not None else "N/A"
+    ui.field("store size:", size)
+    ui.field("slices:", f"{stats.count} / {stats.capacity}  {ui.bar(fill, slots=16)}")
     ui.field("reach:", f"{reach:,} tokens")
     ui.field("hit rate:", "N/A (no live session)")
     ui.field("resident:", f"~{resident_mb} MB RAM (estimate)")
     ui.field("pool-mode:", cfg.mode)
     ui.field("index:", cfg.index)
+    ui.field("last index:", _index_time(stats.last_indexed_at))
+    ui.field("embedding:", f"StaticEncoder ({ENCODER_VERSION}, dim {cfg.dim})")
     ui.line()
     return 0
 
 
-def _pool_counts(cfg: PoolConfig) -> tuple[int, int]:
-    """``(slices_used, capacity)`` for the pool at ``cfg.dir`` (0/0 if none on disk yet).
-
-    Opens the pool read-only via :class:`Session`'s storage layer; on a fresh/absent pool
-    the count is 0. Closed immediately so no mmap handle lingers (Windows-safe).
-    """
-    from aether_context.context_pool import ContextPool, slice_cost_bytes
-
-    pool = ContextPool(cfg)
+def _index_time(timestamp: float | None) -> str:
+    """Older pools have no timestamp. A clear or a file copy can also change the mtime."""
+    if not isinstance(timestamp, (int, float)) or isinstance(timestamp, bool):
+        return "N/A"
     try:
-        used = len(pool)
-        capacity = pool.ceiling_bytes // slice_cost_bytes(cfg.dim)
-        return used, int(capacity)
-    finally:
-        pool.close()
+        return datetime.fromtimestamp(timestamp, timezone.utc).isoformat(timespec="seconds")
+    except (OSError, OverflowError, ValueError):
+        return "N/A"
 
 
 # ---------------------------------------------------------------------------
@@ -668,8 +663,6 @@ def _clear_pool_slices(cfg: PoolConfig) -> int:
     happy path also closes (it must, so the emptied sidecar is on disk before we return and
     a following ``status`` reads zero slices).
     """
-    from aether_context.context_pool import ContextPool
-
     pool = ContextPool(cfg)
     try:
         return pool.clear_session(None)  # None -> clear all sessions' slices

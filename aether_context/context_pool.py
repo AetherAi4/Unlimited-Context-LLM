@@ -26,8 +26,9 @@ Two files inside the pool dir (``config.dir``):
   * ``vectors.f32`` — a flat ``float32`` mmap of ``[capacity, dim]`` rows; each live slice
     owns one row by its ``row`` index. Grown by re-allocating to a larger capacity.
   * ``pool.json`` — the sidecar header + per-slice metadata records. The vectors file is
-    the bulk store; the sidecar is the index of record (id → row + payload). A malformed
-    sidecar raises :class:`~aether_context.errors.PoolCorrupt`.
+    the bulk store; the sidecar is the index of record (id → row + payload). The optional
+    ``last_indexed_at`` is the Unix time of the last add or replacement, preserved on clear.
+    A malformed sidecar raises :class:`~aether_context.errors.PoolCorrupt`.
 
 The in-RAM ANN index is rebuilt from the persisted vectors on open, so reopening never
 requires the optional ``hnswlib`` to have been present when the pool was written.
@@ -40,6 +41,7 @@ import os
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import time
 from typing import Any
 
 import numpy as np
@@ -47,7 +49,7 @@ import numpy as np
 from aether_context._log import get_logger
 from aether_context.config import PoolConfig, TOKENS_PER_GB
 from aether_context.errors import PoolBudgetError, PoolCorrupt
-from aether_context.quantize import dequantize, packed_bytes_per_row, quantize
+from aether_context.quantize import SUPPORTED_BITS, dequantize, packed_bytes_per_row, quantize
 from aether_context.witness import Witness
 
 logger = get_logger(__name__)
@@ -97,6 +99,36 @@ def _default_ceiling_bytes(pool_gb: int, dim: int) -> int:
     """
     slices = (pool_gb * TOKENS_PER_GB) // 512
     return int(slices) * slice_cost_bytes(dim)
+
+
+@dataclass(frozen=True)
+class PoolDiskStats:
+    """Persisted pool state and configured slice limit, without opening the vector mmap."""
+
+    count: int
+    capacity: int
+    store_bytes: int | None
+    last_indexed_at: float | None
+
+
+def _vectors_filename(bits: int) -> str:
+    return f"vectors.q{bits}" if bits else VECTORS_FILENAME
+
+
+def _unindexed_store_bytes(directory: Path) -> int | None:
+    """Before the first flush, only a single vector file identifies the active store."""
+    sizes = []
+    for bits in SUPPORTED_BITS:
+        try:
+            sizes.append((directory / _vectors_filename(bits)).stat().st_size)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            logger.debug("could not measure pool at %s: %s", directory, exc)
+            return None
+    if len(sizes) > 1:
+        return None
+    return sizes[0] if sizes else 0
 
 
 @dataclass
@@ -256,7 +288,7 @@ class ContextPool:
         self._qbits = int(getattr(config, "quantize_bits", 0) or 0)
         self._mdtype = np.uint8 if self._qbits else np.float32
         self._mcols = packed_bytes_per_row(self._dim, self._qbits) if self._qbits else self._dim
-        self._vname = f"vectors.q{self._qbits}" if self._qbits else VECTORS_FILENAME
+        self._vname = _vectors_filename(self._qbits)
         self._scale_of: dict[str, float] = {}   # per-slice quant scale (qbits>0 only)
         self._dir = Path(config.dir)
         # Resolve the index kind: honor 'hnsw' only when the lib is importable. 'tiered' is
@@ -299,6 +331,7 @@ class ContextPool:
         self._mmap: np.memmap | None = None
         self._capacity = 0
         self._dirty = False
+        self._last_indexed_at: float | None = None
         # Monotone write clock: bumped on every add so the witness can tell a freshly paged-in
         # slice from a stale one and apply its temporal lock-in (anti-thrash) on eviction.
         self._tick = 0.0
@@ -393,6 +426,7 @@ class ContextPool:
         self._dirty = True
         self._index_dirty = True
         self.evict_to_budget()
+        self._last_indexed_at = time()
 
     # -- read ------------------------------------------------------------------
     def search(
@@ -622,6 +656,7 @@ class ContextPool:
             "capacity": self._capacity,
             "index": self._config.index,
             "ceiling_bytes": self._ceiling_bytes,
+            "last_indexed_at": self._last_indexed_at,
             "slices": records,
         }
         tmp = self._metadata_file().with_suffix(".json.tmp")
@@ -629,27 +664,78 @@ class ContextPool:
         os.replace(tmp, self._metadata_file())
         self._dirty = False
 
-    def _load(self) -> None:
-        """Restore a pool from ``pool.json`` + ``vectors.f32``; raise PoolCorrupt on bad data."""
-        path = self._metadata_file()
+    @staticmethod
+    def _read_metadata(config: PoolConfig) -> dict[str, Any]:
+        """Read and validate the sidecar without mapping or rewriting the vectors."""
+        path = config.dir / METADATA_FILENAME
         try:
             header = json.loads(path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError, ValueError) as exc:
             raise PoolCorrupt(f"could not read pool metadata at {path}: {exc}") from exc
         try:
             disk_dim = int(header["dim"])
-            records = header["slices"]
-            capacity = int(header.get("capacity", len(records)))
-        except (KeyError, TypeError, ValueError) as exc:
+            header["quantize_bits"] = int(header.get("quantize_bits", 0))
+            if not isinstance(header["slices"], list):
+                raise TypeError("expected a list of slices")
+            header["capacity"] = int(header.get("capacity", len(header["slices"])))
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise PoolCorrupt(
                 f"pool metadata at {path} is missing required fields: {exc}"
             ) from exc
-        if disk_dim != self._dim:
+        if disk_dim != config.dim:
             raise PoolCorrupt(
-                f"pool at {self._dir} was written with dim={disk_dim}, "
-                f"but this pool expects dim={self._dim}",
+                f"pool at {config.dir} was written with dim={disk_dim}, "
+                f"but this pool expects dim={config.dim}",
             )
-        disk_qbits = int(header.get("quantize_bits", 0))
+        # Check and normalize the same records for status and reopen, before any mmap writes.
+        try:
+            for rec in header["slices"]:
+                for key in ("id", "session", "text"):
+                    if not isinstance(rec[key], str):
+                        raise TypeError(f"expected a string for {key}")
+                rec["row"] = int(rec["row"])
+                if not 0 <= rec["row"] < header["capacity"]:
+                    raise ValueError(f"row {rec['row']} outside the vector capacity")
+                rec["tokens"] = int(rec["tokens"])
+                if not isinstance(rec.get("meta"), dict):
+                    rec["meta"] = dict(rec.get("meta", {}))
+                rec["score"] = float(rec.get("score", 0.0))
+                if header["quantize_bits"]:
+                    rec["scale"] = float(rec.get("scale", 1.0))
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise PoolCorrupt(
+                f"pool metadata at {path} has a malformed slice record: {exc}"
+            ) from exc
+        return header
+
+    @classmethod
+    def disk_stats(cls, config: PoolConfig) -> PoolDiskStats:
+        """Inspect the stored index, without opening the pool or starting a session."""
+        ceiling = _default_ceiling_bytes(config.pool_gb, config.dim)
+        capacity = ceiling // slice_cost_bytes(config.dim)
+        path = config.dir / METADATA_FILENAME
+        if not path.exists():
+            return PoolDiskStats(0, capacity, _unindexed_store_bytes(config.dir), None)
+        header = cls._read_metadata(config)
+        # A Session can write a quantized pool without persisting a separate config.json.
+        vectors = config.dir / _vectors_filename(header["quantize_bits"])
+        try:
+            size = path.stat().st_size + vectors.stat().st_size
+        except FileNotFoundError as exc:
+            raise PoolCorrupt(f"missing pool file: {exc.filename}") from exc
+        except OSError as exc:
+            logger.debug("could not measure pool at %s: %s", config.dir, exc)
+            size = None
+        # As in __len__, each slice ID counts once even if the sidecar repeats it.
+        count = len({rec["id"] for rec in header["slices"]})
+        return PoolDiskStats(count, capacity, size, header.get("last_indexed_at"))
+
+    def _load(self) -> None:
+        """Restore a pool from ``pool.json`` + ``vectors.f32``; raise PoolCorrupt on bad data."""
+        path = self._metadata_file()
+        header = self._read_metadata(self._config)
+        records = header["slices"]
+        disk_qbits = header["quantize_bits"]
         if disk_qbits != self._qbits:
             raise PoolCorrupt(
                 f"pool at {self._dir} was written with quantize_bits={disk_qbits}, "
@@ -660,15 +746,16 @@ class ContextPool:
             raise PoolCorrupt(
                 f"pool metadata at {path} present but vectors file {vfile} is missing"
             )
-        self._capacity = max(capacity, _INITIAL_CAPACITY)
+        self._last_indexed_at = header.get("last_indexed_at")
+        self._capacity = max(header["capacity"], _INITIAL_CAPACITY)
         self._open_mmap(self._capacity)
         assert self._mmap is not None
         try:
             for rec in records:
                 sid = rec["id"]
-                row = int(rec["row"])
+                row = rec["row"]
                 if self._qbits:
-                    scale = float(rec.get("scale", 1.0))
+                    scale = rec["scale"]
                     self._scale_of[sid] = scale
                     vec = dequantize(np.asarray(self._mmap[row])[None],
                                      np.array([scale], dtype=np.float32),
@@ -680,9 +767,9 @@ class ContextPool:
                     session=rec["session"],
                     vector=vec,
                     text=rec["text"],
-                    tokens=int(rec["tokens"]),
-                    meta=dict(rec.get("meta", {})),
-                    score=float(rec.get("score", 0.0)),
+                    tokens=rec["tokens"],
+                    meta=rec["meta"],
+                    score=rec["score"],
                 )
                 self._order.append(sid)
                 self._row_of[sid] = row
@@ -810,6 +897,7 @@ class ContextPool:
 
 __all__ = [
     "ContextPool",
+    "PoolDiskStats",
     "Slice",
     "slice_cost_bytes",
     "POOL_FORMAT_VERSION",

@@ -147,9 +147,9 @@ def test_verification_leaves_the_configured_pool_empty(tmp_pool_dir: Path) -> No
 
     # Assert
     from aether_context.config import PoolConfig
+    from aether_context.context_pool import ContextPool
 
-    slices, _capacity = cli._pool_counts(PoolConfig.load(tmp_pool_dir))
-    assert slices == 0
+    assert ContextPool.disk_stats(PoolConfig.load(tmp_pool_dir)).count == 0
 
 
 # --- non-interactive discipline ----------------------------------------------

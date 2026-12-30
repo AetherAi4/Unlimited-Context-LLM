@@ -12,6 +12,8 @@ Mirrors the AAA pytest style used across the suite.
 """
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +22,9 @@ import pytest
 from aether_context import cli
 from aether_context.cli import ReplState, dispatch_slash
 from aether_context.config import PoolConfig
+from aether_context.context_pool import ContextPool
+from aether_context.encoder import ENCODER_VERSION
+from aether_context.errors import PoolCorrupt
 from aether_context.session import Session
 
 
@@ -39,6 +44,13 @@ def test_run_returns_zero_and_produces_output(
 
 
 # --- status ------------------------------------------------------------------
+def _status_fields(pool_dir: Path, capsys: pytest.CaptureFixture[str]) -> dict[str, str]:
+    assert cli.main(["status", "--dir", str(pool_dir)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    pairs = (line.split(":", 1) for line in lines if ":" in line)
+    return {key.strip(): value.strip() for key, value in pairs}
+
+
 def test_status_prints_fields_after_a_run(
     tmp_pool_dir: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -59,23 +71,146 @@ def test_status_prints_fields_after_a_run(
     assert "pool-mode" in out
 
 
+@pytest.mark.parametrize(
+    "bits,filename", [(0, "vectors.f32"), (4, "vectors.q4"), (8, "vectors.q8")]
+)
+def test_status_reads_store_without_rewriting_it(
+    tmp_pool_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    bits: int,
+    filename: str,
+) -> None:
+    monkeypatch.setattr("aether_context.context_pool.time", lambda: 1_700_000_000)
+    with Session(model="mock", pool_dir=tmp_pool_dir, pool_quantize=bits) as session:
+        session.remember("A persisted fact")
+    store = [tmp_pool_dir / "pool.json", tmp_pool_dir / filename]
+    size = sum(path.stat().st_size for path in store)
+    (tmp_pool_dir / "unrelated.txt").write_text("ignore me")
+    for path in store:
+        os.utime(path, (1_600_000_000, 1_600_000_000))
+
+    fields = _status_fields(tmp_pool_dir, capsys)
+
+    assert fields["store size"] == f"{size:,} bytes"
+    assert fields["last index"] == "2023-11-14T22:13:20+00:00"
+    assert fields["embedding"] == f"StaticEncoder ({ENCODER_VERSION}, dim 256)"
+    assert fields["slices"].startswith("1 / ")
+    assert all(path.stat().st_mtime == 1_600_000_000 for path in store)
+
+
+def test_status_before_indexing(tmp_pool_dir: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    PoolConfig(dir=tmp_pool_dir, dim=128).save()
+
+    fields = _status_fields(tmp_pool_dir, capsys)
+
+    assert fields["store size"] == "0 bytes"
+    assert fields["last index"] == "N/A"
+    assert fields["embedding"] == f"StaticEncoder ({ENCODER_VERSION}, dim 128)"
+
+
+@pytest.mark.parametrize("bits", [0, 4, 8])
+def test_status_measures_vectors_before_first_flush(
+    tmp_pool_dir: Path, capsys: pytest.CaptureFixture[str], bits: int
+) -> None:
+    with Session(model="mock", pool_dir=tmp_pool_dir, pool_quantize=bits) as session:
+        session.remember("A pending fact")
+        size = session.pool.vectors_path.stat().st_size
+        assert size > 0
+
+        fields = _status_fields(tmp_pool_dir, capsys)
+
+        assert fields["store size"] == f"{size:,} bytes"
+        assert fields["last index"] == "N/A"
+        assert not session.pool.metadata_path.exists()
+
+
+def test_status_unknown_store_size_with_ambiguous_vectors(
+    tmp_pool_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_pool_dir / "vectors.f32").write_bytes(b"old")
+    (tmp_pool_dir / "vectors.q8").write_bytes(b"new")
+
+    assert _status_fields(tmp_pool_dir, capsys)["store size"] == "N/A"
+
+
+@pytest.mark.parametrize("problem", ["missing id", "bad row", "negative row", "null", "bad tokens"])
+def test_status_and_reopen_reject_malformed_slices(
+    tmp_pool_dir: Path, capsys: pytest.CaptureFixture[str], problem: str
+) -> None:
+    with Session(model="mock", pool_dir=tmp_pool_dir) as session:
+        session.remember("A persisted fact")
+    path = tmp_pool_dir / "pool.json"
+    header = json.loads(path.read_text(encoding="utf-8"))
+    record = header["slices"][0]
+    if problem == "missing id":
+        del record["id"]
+    elif problem == "bad row":
+        record["row"] = header["capacity"]
+    elif problem == "negative row":
+        record["row"] = -1
+    elif problem == "null":
+        header["slices"][0] = None
+    else:
+        record["tokens"] = "invalid"
+    path.write_text(json.dumps(header), encoding="utf-8")
+
+    assert cli.main(["status", "--dir", str(tmp_pool_dir)]) == 1
+    assert "malformed slice record" in capsys.readouterr().err
+    with pytest.raises(PoolCorrupt, match="malformed slice record"):
+        ContextPool(PoolConfig(dir=tmp_pool_dir))
+
+
+def test_status_counts_duplicate_slice_ids_once(
+    tmp_pool_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with Session(model="mock", pool_dir=tmp_pool_dir) as session:
+        session.remember("One")
+        session.remember("Two")
+    path = tmp_pool_dir / "pool.json"
+    header = json.loads(path.read_text(encoding="utf-8"))
+    header["slices"][1]["id"] = header["slices"][0]["id"]
+    path.write_text(json.dumps(header), encoding="utf-8")
+
+    assert _status_fields(tmp_pool_dir, capsys)["slices"].startswith("1 / ")
+
+
+@pytest.mark.parametrize("timestamp", [None, "invalid", 10**30])
+def test_status_without_a_valid_index_time(
+    tmp_pool_dir: Path, capsys: pytest.CaptureFixture[str], timestamp: object
+) -> None:
+    with Session(model="mock", pool_dir=tmp_pool_dir) as session:
+        session.remember("An older fact")
+    path = tmp_pool_dir / "pool.json"
+    header = json.loads(path.read_text(encoding="utf-8"))
+    if timestamp is None:
+        header.pop("last_indexed_at", None)  # legacy pool
+    else:
+        header["last_indexed_at"] = timestamp
+    path.write_text(json.dumps(header), encoding="utf-8")
+
+    fields = _status_fields(tmp_pool_dir, capsys)
+
+    assert fields["last index"] == "N/A"
+    assert fields["slices"].startswith("1 / ")
+
+
 def test_status_hit_rate_is_honestly_na_without_a_live_session(
     tmp_pool_dir: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """`status` never fabricates a hit rate when no pager is running — it says N/A."""
-    cli.main(["status", "--dir", str(tmp_pool_dir)])
-    out = capsys.readouterr().out.lower()
-    assert "hit rate" in out
-    assert "n/a" in out
+    assert _status_fields(tmp_pool_dir, capsys)["hit rate"] == "N/A (no live session)"
 
 
 # --- clear -------------------------------------------------------------------
 def test_clear_empties_the_pool_and_status_shows_zero_slices(
-    tmp_pool_dir: Path, capsys: pytest.CaptureFixture[str]
+    tmp_pool_dir: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """`clear --dir <tmp> --yes` empties the pool; a following status shows 0 slices."""
     # Arrange: a run leaves slices in the pool.
-    cli.main(["run", "encode some spill", "--model", "mock", "--dir", str(tmp_pool_dir)])
+    with monkeypatch.context() as clock:
+        clock.setattr("aether_context.context_pool.time", lambda: 1_700_000_000)
+        cli.main(["run", "encode some spill", "--model", "mock", "--dir", str(tmp_pool_dir)])
     capsys.readouterr()
 
     # Act: clear the whole pool (non-tty needs --yes to proceed).
@@ -85,9 +220,9 @@ def test_clear_empties_the_pool_and_status_shows_zero_slices(
     # Assert: the clear reported, and status now counts zero slices.
     assert code == 0
     assert "cleared" in out
-    cli.main(["status", "--dir", str(tmp_pool_dir)])
-    status_out = capsys.readouterr().out.lower()
-    assert "slices:      0 /" in status_out
+    fields = _status_fields(tmp_pool_dir, capsys)
+    assert fields["slices"].startswith("0 /")
+    assert fields["last index"] == "2023-11-14T22:13:20+00:00"
 
 
 def test_clear_non_tty_without_yes_refuses_a_persistent_dir(

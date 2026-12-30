@@ -245,9 +245,15 @@ hard-stops anyway; it just keeps what's relevant.
 | `aether-context run "<task>"` | One-shot a task with full reach, then print the result. |
 | `aether-context run "<task>" --no-mpo-chain` | Same, with the MPO context chain disabled (plain cosine). |
 | `aether-context chat` | Open an interactive session; type `/status` anytime, `/clear` to reset. |
-| `aether-context status` | See pool size, slices used, reach, and hit rate at a glance. |
+| `aether-context status` | Check pool usage, store size on disk, last index time (UTC), and embedding model. |
 | `aether-context doctor` | Check Ollama, your model, disk, and RAM before a long run. |
 | `aether-context --pool 20` | Resize the pool anytime (non-destructive re-index). |
+
+`status` counts the bytes in `pool.json` and the active vector file. Before the first
+save, it reports the size of a lone vector file or `N/A` if several files could be active.
+The last index time records when the pool last added or replaced a slice. New pools and
+older stores without a timestamp show `N/A` until then. The embedding field identifies the built-in
+retrieval encoder and its dimension. The `--model` option selects the text generator.
 
 > **Tip:** run `aether-context doctor` first — it catches the three things that ever go wrong
 > (Ollama down, model not pulled, not enough disk) and prints the exact fix.
