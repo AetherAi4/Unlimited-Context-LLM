@@ -7,6 +7,8 @@ All notable changes to `aether-context` are documented here. Format follows
 ## [Unreleased]
 
 ### Added
+- `aether-context status` reports the store size in bytes, the last index time in UTC and
+  the configured embedding encoder. Checking status leaves the pool files untouched (#60).
 - Optional `[latent]` extra (torch + transformers + pydantic) with `aether_context.latent`: a
   `NativeMemoryLLM` protocol, a digest-verified tensor codec, grant/admission/receipt helpers for
   the `latent_v1` manifests, and an HF soft-prefix backend that runs one frozen model as a
